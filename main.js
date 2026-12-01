@@ -1197,3 +1197,282 @@ function hookHeroMotion() {
   }, { threshold: 0.35 });
   document.querySelectorAll('.pcard').forEach(function (c) { io.observe(c); });
 })();
+
+/* ══════════════════════════════════════════════════════════
+   NOC Visitor Telemetry — IP, Geolocation & Session Alert
+   Routes visitor packet metadata to Google Apps Script webhook.
+   URL controls:
+     ?debug_visit=1  -> Force-send telemetry (works on localhost & bypasses cooldown)
+     ?ignore_me=1    -> Opt out this browser (owner device) from future alerts
+     ?ignore_me=0    -> Re-enable alerts on this browser
+   ══════════════════════════════════════════════════════════ */
+(function visitorTelemetry() {
+  var GAS_URL = 'https://script.google.com/macros/s/AKfycbxU-uJZA4x_t7w-1oqUhk3GLXb6X2E3lxXsFOXCIMkGXnXCvWh2yG9WPDAMAHbBE1Y/exec';
+  var COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes per visitor device
+  var STORAGE_TS_KEY = 'mg_visit_ts';
+  var SESSION_KEY = 'mg_visit_logged';
+  var IGNORE_KEY = 'mg_ignore_owner';
+
+  var params;
+  try { params = new URLSearchParams(location.search); } catch (e) { params = null; }
+  var isDebug = params && params.get('debug_visit') === '1';
+
+  // Owner opt-out switch (?ignore_me=1 or ?ignore_me=0)
+  if (params && params.has('ignore_me')) {
+    try {
+      if (params.get('ignore_me') === '1') {
+        localStorage.setItem(IGNORE_KEY, '1');
+        if (typeof popToast === 'function') setTimeout(function () { popToast('TELEMETRY ● OWNER IGNORED'); }, 1200);
+        return;
+      } else if (params.get('ignore_me') === '0') {
+        localStorage.removeItem(IGNORE_KEY);
+        if (typeof popToast === 'function') setTimeout(function () { popToast('TELEMETRY ● TRACKING ENABLED'); }, 1200);
+      }
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  if (!isDebug) {
+    // 1. Skip local development environments unless ?debug_visit=1
+    var host = location.hostname;
+    if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1' || location.protocol === 'file:') {
+      return;
+    }
+
+    // 2. Skip if owner opted out on this browser
+    try {
+      if (localStorage.getItem(IGNORE_KEY) === '1') return;
+    } catch (e) { /* ignore */ }
+
+    // 3. Skip bots, crawlers, and link-preview scrapers
+    var ua = navigator.userAgent || '';
+    if (navigator.webdriver || /bot|crawl|spider|slurp|facebookexternalhit|whatsapp|preview|lighthouse|headlesschrome|uptimerobot|pingdom|semrush|ahrefs/i.test(ua)) {
+      return;
+    }
+
+    // 4. Deduplicate refreshes & rapid repeat opens (session + 30m cooldown)
+    try {
+      if (sessionStorage.getItem(SESSION_KEY) === '1') return;
+      var lastTs = parseInt(localStorage.getItem(STORAGE_TS_KEY) || '0', 10);
+      if (lastTs && (Date.now() - lastTs) < COOLDOWN_MS) return;
+    } catch (e) { /* storage blocked in strict private mode */ }
+  }
+
+  function fetchJsonWithTimeout(url, ms) {
+    return new Promise(function (resolve, reject) {
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timer = setTimeout(function () {
+        if (ctrl) ctrl.abort();
+        reject(new Error('timeout'));
+      }, ms || 4500);
+
+      fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
+        .then(function (res) {
+          clearTimeout(timer);
+          if (!res.ok) throw new Error('status ' + res.status);
+          return res.json();
+        })
+        .then(resolve)
+        .catch(function (err) {
+          clearTimeout(timer);
+          reject(err);
+        });
+    });
+  }
+
+  // Multi-provider Geo-IP resolution (ipwho.is -> ipapi.co -> ipify)
+  function resolveGeoInfo() {
+    return fetchJsonWithTimeout('https://ipwho.is/', 4500)
+      .then(function (d) {
+        if (!d || d.success === false || !d.ip) throw new Error('ipwho failed');
+        var conn = d.connection || {};
+        var tz = d.timezone || {};
+        return {
+          ip: d.ip,
+          city: d.city || '',
+          region: d.region || '',
+          country: d.country || '',
+          postal: d.postal || '',
+          lat: d.latitude || '',
+          lon: d.longitude || '',
+          isp: conn.org || conn.isp || '',
+          asn: conn.asn ? ('AS' + conn.asn) : '',
+          timezone: tz.id || '',
+          source: 'ipwho.is'
+        };
+      })
+      .catch(function () {
+        return fetchJsonWithTimeout('https://ipapi.co/json/', 4500).then(function (d) {
+          if (!d || d.error || !d.ip) throw new Error('ipapi failed');
+          return {
+            ip: d.ip,
+            city: d.city || '',
+            region: d.region || '',
+            country: d.country_name || d.country || '',
+            postal: d.postal || '',
+            lat: d.latitude || '',
+            lon: d.longitude || '',
+            isp: d.org || '',
+            asn: d.asn || '',
+            timezone: d.timezone || '',
+            source: 'ipapi.co'
+          };
+        });
+      })
+      .catch(function () {
+        return fetchJsonWithTimeout('https://api.ipify.org?format=json', 3500).then(function (d) {
+          if (!d || !d.ip) throw new Error('ipify failed');
+          return {
+            ip: d.ip,
+            city: '',
+            region: '',
+            country: '',
+            postal: '',
+            lat: '',
+            lon: '',
+            isp: '',
+            asn: '',
+            timezone: '',
+            source: 'ipify'
+          };
+        });
+      })
+      .catch(function () {
+        return {
+          ip: 'Blocked by client ad/privacy shield',
+          city: '',
+          region: '',
+          country: '',
+          postal: '',
+          lat: '',
+          lon: '',
+          isp: 'Unavailable',
+          asn: '',
+          timezone: '',
+          source: 'browser-only'
+        };
+      });
+  }
+
+  function detectDeviceSummary(ua) {
+    var os = 'Unknown OS';
+    if (/Windows NT 10|Windows NT 11/.test(ua)) os = 'Windows 10/11';
+    else if (/Windows/.test(ua)) os = 'Windows';
+    else if (/Android/.test(ua)) os = 'Android';
+    else if (/iPhone|iPad|iPod/.test(ua)) os = 'iOS';
+    else if (/Mac OS X/.test(ua)) os = 'macOS';
+    else if (/Linux/.test(ua)) os = 'Linux';
+
+    var browser = 'Unknown Browser';
+    if (/Edg\//.test(ua)) browser = 'Edge';
+    else if (/OPR\/|Opera/.test(ua)) browser = 'Opera';
+    else if (/Chrome\//.test(ua) && !/Chromium/.test(ua)) browser = 'Chrome';
+    else if (/Firefox\//.test(ua)) browser = 'Firefox';
+    else if (/Safari\//.test(ua) && !/Chrome/.test(ua)) browser = 'Safari';
+
+    var kind = /Mobi|Android|iPhone|iPad|iPod/i.test(ua) ? 'Mobile/Tablet' : 'Desktop';
+    return kind + ' · ' + browser + ' on ' + os;
+  }
+
+  function sendVisitPacket() {
+    resolveGeoInfo().then(function (geo) {
+      var now = new Date();
+      var istTime = '';
+      try {
+        istTime = now.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium' }) + ' IST';
+      } catch (e) {
+        istTime = now.toUTCString();
+      }
+
+      var browserTz = '';
+      try { browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) { /* ignore */ }
+
+      var locParts = [geo.city, geo.region, geo.country].filter(Boolean);
+      var locationStr = locParts.length ? locParts.join(', ') : (browserTz ? ('Timezone: ' + browserTz) : 'Unknown Location');
+      if (geo.postal) locationStr += ' (' + geo.postal + ')';
+
+      var mapLink = (geo.lat && geo.lon)
+        ? ('https://www.google.com/maps?q=' + geo.lat + ',' + geo.lon)
+        : 'N/A';
+
+      var ispStr = [geo.asn, geo.isp].filter(Boolean).join(' · ') || 'Unavailable';
+      var refStr = document.referrer || 'Direct / Bookmark';
+      var uaStr = navigator.userAgent || 'Unknown';
+      var deviceStr = detectDeviceSummary(uaStr);
+      var screenStr = window.screen ? (window.screen.width + 'x' + window.screen.height + ' @' + (window.devicePixelRatio || 1) + 'x') : 'Unknown';
+      var langStr = navigator.language || '';
+
+      var reportLines = [
+        '═══ PORTFOLIO INGRESS TELEMETRY ═══',
+        'Time (IST)  : ' + istTime,
+        'IP Address  : ' + geo.ip,
+        'Location    : ' + locationStr,
+        'ISP / Org   : ' + ispStr,
+        'Coordinates : ' + ((geo.lat && geo.lon) ? (geo.lat + ', ' + geo.lon) : 'N/A'),
+        'Google Maps : ' + mapLink,
+        'Referrer    : ' + refStr,
+        'Device      : ' + deviceStr,
+        'Screen      : ' + screenStr,
+        'Timezone    : ' + (geo.timezone || browserTz || 'Unknown') + (langStr ? (' (' + langStr + ')') : ''),
+        'Page URL    : ' + location.href,
+        'User-Agent  : ' + uaStr,
+        'Geo Source  : ' + geo.source
+      ];
+
+      // Includes name/email/subject/message so the existing Google Apps Script
+      // emails it immediately, plus structured fields for Google Sheets logging.
+      var payload = {
+        type: 'visitor_log',
+        name: 'Portfolio Visitor Telemetry',
+        email: 'noreply@gorlamaheshkumar.github.io',
+        subject: '🌐 New Portfolio Visitor: ' + locationStr + ' [' + geo.ip + ']',
+        message: reportLines.join('\n'),
+        timestamp: now.toISOString(),
+        istTime: istTime,
+        ip: geo.ip,
+        city: geo.city,
+        region: geo.region,
+        country: geo.country,
+        postal: geo.postal,
+        coordinates: (geo.lat && geo.lon) ? (geo.lat + ', ' + geo.lon) : '',
+        mapLink: mapLink,
+        isp: ispStr,
+        referrer: refStr,
+        device: deviceStr,
+        screen: screenStr,
+        timezone: geo.timezone || browserTz || '',
+        language: langStr,
+        pageUrl: location.href,
+        userAgent: uaStr
+      };
+
+      return fetch(GAS_URL, {
+        method: 'POST',
+        mode: 'no-cors',
+        keepalive: true,
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      }).then(function () {
+        try {
+          sessionStorage.setItem(SESSION_KEY, '1');
+          localStorage.setItem(STORAGE_TS_KEY, String(Date.now()));
+        } catch (e) { /* ignore */ }
+        if (isDebug && typeof popToast === 'function') {
+          popToast('TELEMETRY TX ● 200 OK');
+        }
+      });
+    }).catch(function () {
+      if (isDebug && typeof popToast === 'function') {
+        popToast('TELEMETRY ERR ● BLOCKED');
+      }
+    });
+  }
+
+  // Defer execution until after preloader/initial render so WebGL FPS stays untouched
+  if (document.readyState === 'complete') {
+    setTimeout(sendVisitPacket, 2200);
+  } else {
+    addEventListener('load', function () {
+      setTimeout(sendVisitPacket, 2200);
+    });
+  }
+})();
